@@ -1,11 +1,12 @@
-from fractions import Fraction
+import io
 import os
 from pathlib import Path
 import queue
+import time
+
 import av
 import numpy as np
 import streamlit as st
-from streamlit_webrtc import AudioProcessorBase, WebRtcMode, webrtc_streamer
 
 from audio_utils import downsample_48k_to_16k_10ms_chunks
 from live_translator_worker import (
@@ -16,10 +17,11 @@ from live_translator_worker import (
 )
 
 
-def _load_local_env() -> None:
+def _load_local_env(override_existing: bool = True) -> str:
     env_path = Path(__file__).resolve().parent / ".env"
     if not env_path.exists():
-        return
+        return os.getenv("GEMINI_API_KEY", "").strip()
+
     for line in env_path.read_text(encoding="utf-8").splitlines():
         cleaned = line.strip()
         if not cleaned or cleaned.startswith("#") or "=" not in cleaned:
@@ -27,11 +29,11 @@ def _load_local_env() -> None:
         key, value = cleaned.split("=", 1)
         key = key.strip()
         value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
+        if key and (override_existing or key not in os.environ):
             os.environ[key] = value
 
+    return os.getenv("GEMINI_API_KEY", "").strip()
 
-_load_local_env()
 
 INDIAN_22_CODES = [
     "as", "bn", "brx", "doi", "gu", "hi", "kn", "ks", "kok", "mai",
@@ -64,39 +66,49 @@ def _build_boosted_gemini_wave(voiced_chunks: list[np.ndarray], gain: float = 2.
     return np.clip(scaled, -32768.0, 32767.0).astype(np.int16)
 
 
-class TranslatorAudioProcessor(AudioProcessorBase):
-    def __init__(self, worker: GeminiLiveTranslatorWorker, gain: float = 2.0) -> None:
-        self.worker = worker
-        self.gain = gain
-        self._pts_counter = 0
-        self._logged_frame_err = False
+def _stream_audio_bytes_to_worker(
+    file_bytes: bytes,
+    worker: GeminiLiveTranslatorWorker,
+    progress_bar: st.delta_generator.DeltaGenerator,
+) -> int:
+    """
+    Decodes audio bytes (.wav, .mp3, .m4a, .ogg) into 48 kHz mono PCM16,
+    converts to 16 kHz 10ms chunks via audio_utils, and feeds worker.mic_queue.
+    """
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+    total_chunks = 0
 
-    def recv(self, frame: av.AudioFrame) -> av.AudioFrame:
-        self.worker.mic_frames_in += 1
+    with av.open(io.BytesIO(file_bytes)) as container:
+        audio_streams = [s for s in container.streams if s.type == "audio"]
+        if not audio_streams:
+            return 0
+        stream = audio_streams[0]
+        duration_sec = (
+            float(stream.duration * stream.time_base)
+            if (stream.duration and stream.time_base)
+            else 0.0
+        )
+        start_time = time.monotonic()
 
-        pcm_in = frame.to_ndarray()
-        chunks_16k = downsample_48k_to_16k_10ms_chunks(pcm_in, orig_sr=frame.sample_rate or 48000)
-        for chunk in chunks_16k:
-            self.worker._put_nowait_drop_oldest(self.worker.mic_queue, chunk)
+        for frame in container.decode(stream):
+            resampled_frames = resampler.resample(frame)
+            if not isinstance(resampled_frames, list):
+                resampled_frames = [resampled_frames]
 
-        self.worker._drain_queue(self.worker.audio_out_queue)
+            for r_frame in resampled_frames:
+                pcm_48k = r_frame.to_ndarray()
+                chunks_16k = downsample_48k_to_16k_10ms_chunks(pcm_48k, orig_sr=48000)
+                for chunk in chunks_16k:
+                    worker.enqueue_pcm16_16k_chunk(chunk)
+                    total_chunks += 1
+                    time.sleep(0.01)
 
-        needed_samples = int(frame.samples) if frame.samples else 960
-        silent = np.zeros((1, needed_samples), dtype=np.int16)
+                if duration_sec > 0:
+                    elapsed = time.monotonic() - start_time
+                    progress_bar.progress(min(elapsed / duration_sec, 1.0))
 
-        try:
-            out_frame = av.AudioFrame.from_ndarray(silent, format="s16", layout="mono")
-            out_frame.sample_rate = 48000
-            out_frame.pts = self._pts_counter
-            out_frame.time_base = Fraction(1, 48000)
-            self._pts_counter += needed_samples
-            self.worker.out_frames_sent += 1
-            return out_frame
-        except Exception as exc:
-            if not self._logged_frame_err:
-                self._logged_frame_err = True
-                print(f"[AudioProcessor Error] {type(exc).__name__}: {exc}", flush=True)
-            return frame
+    progress_bar.progress(1.0)
+    return total_chunks
 
 
 @st.fragment(run_every=0.5)
@@ -110,27 +122,119 @@ def render_live_transcript_and_metrics(worker: GeminiLiveTranslatorWorker) -> No
         except queue.Empty:
             break
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Mic Frames In", worker.mic_frames_in)
-    col2.metric("16k Chunks Sent", worker.mic_chunks_sent)
-    col3.metric("Gemini Audio Chunks", worker.gemini_audio_chunks_recv)
-    col4.metric("Transcript Items", len(history))
+    col1, col2, col3 = st.columns(3)
+    col1.metric("16k Chunks Sent", worker.mic_chunks_sent)
+    col2.metric("Gemini Audio Chunks", worker.gemini_audio_chunks_recv)
+    col3.metric("Transcript Items", len(history))
 
     st.subheader("Live Transcript")
-    with st.container(height=280):
+    with st.container(height=280, border=True):
         if not history:
-            st.caption("Listening for speech and live translation transcript...")
+            st.caption("Record or upload speech to see the live transcript and translation...")
         else:
             for entry in history[-100:]:
-                label = "You (Source)" if entry.role == "source" else "Translation"
-                st.markdown(f"**{label}:** {entry.text}")
+                if entry.role == "source":
+                    st.markdown(
+                        f'<div class="bubble-source"><div class="lang-tag-amber">● Source Speech</div><div>{entry.text}</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        f'<div class="bubble-translation"><div class="lang-tag-coral">● Translated Output</div><div>{entry.text}</div></div>',
+                        unsafe_allow_html=True,
+                    )
 
 
 def main() -> None:
     st.set_page_config(page_title="Real-Time AI Voice Translator", layout="wide")
+
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background: linear-gradient(135deg, #151722 0%, #1C1F2E 55%, #231D2B 100%);
+            color: #F3F4F6;
+        }
+        .block-container {
+            padding-top: 2rem;
+            padding-bottom: 2.5rem;
+        }
+        [data-testid="stSidebar"] {
+            background-color: #1B1E2B;
+            border-right: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            background-color: #262938;
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            border-radius: 16px;
+            padding: 10px 14px;
+            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.28);
+        }
+        div[data-testid="stMetric"] {
+            background-color: #262938;
+            border: 1px solid rgba(255, 255, 255, 0.09);
+            border-top: 3px solid #F59E0B;
+            border-radius: 14px;
+            padding: 12px 16px;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+        }
+        .stButton > button[kind="primary"] {
+            background: linear-gradient(90deg, #F25C3B 0%, #F59E0B 100%);
+            border: none;
+            color: #FFFFFF;
+            font-weight: 600;
+            border-radius: 999px;
+            padding: 0.55rem 1.2rem;
+        }
+        .stButton > button[kind="primary"]:hover {
+            filter: brightness(1.08);
+        }
+        .stButton > button:not([kind="primary"]) {
+            border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            color: #F3F4F6;
+            background-color: #32364A;
+        }
+        .stButton > button:not([kind="primary"]):hover {
+            border-color: #F25C3B;
+            color: #FBBF24;
+            background-color: #3B4057;
+        }
+        .bubble-source {
+            background-color: #32364A;
+            border-radius: 12px;
+            padding: 10px 14px;
+            margin: 6px 0;
+            color: #F3F4F6;
+        }
+        .bubble-translation {
+            background-color: #2E2B3D;
+            border: 1px solid rgba(242, 92, 59, 0.35);
+            border-radius: 12px;
+            padding: 10px 14px;
+            margin: 6px 0;
+            color: #FFFFFF;
+        }
+        .lang-tag-amber {
+            color: #FBBF24;
+            font-size: 0.78rem;
+            font-weight: 600;
+            margin-bottom: 3px;
+        }
+        .lang-tag-coral {
+            color: #FB7152;
+            font-size: 0.78rem;
+            font-weight: 600;
+            margin-bottom: 3px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
     st.title("Real-Time AI Voice Translator")
 
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    api_key = _load_local_env(override_existing=True)
     if not api_key:
         st.error(
             "`GEMINI_API_KEY` was not found in `.env` or environment variables. "
@@ -154,12 +258,11 @@ def main() -> None:
         )
         st.caption(f"Model: `{DEFAULT_LIVE_MODEL}`")
         st.caption("Supports all 22 official Indian languages + 50 other languages.")
-        if st.button("Clear Transcript"):
+
+        st.divider()
+
+        if st.button("Clear Transcript", use_container_width=True):
             st.session_state["transcript_history"] = []
-        if st.button("Reconnect Live Session"):
-            existing = st.session_state.get("translator_worker")
-            if existing is not None:
-                existing.force_reconnect()
 
     worker: GeminiLiveTranslatorWorker | None = st.session_state.get("translator_worker")
     active_lang: str | None = st.session_state.get("active_lang_code")
@@ -178,60 +281,99 @@ def main() -> None:
         st.session_state["active_lang_code"] = target_lang_code
         st.session_state.pop("captured_gemini_wave", None)
         st.session_state["show_captured_audio"] = False
-        st.session_state["was_playing"] = False
-
-    st.write(
-        f"Speak into your mic to watch the live transcript in **{selected_lang_name}**, then click **STOP** and **Play Captured Gemini Audio** to listen."
-    )
-
-    def processor_factory() -> TranslatorAudioProcessor:
-        return TranslatorAudioProcessor(worker=worker, gain=gain)
-
-    ctx = webrtc_streamer(
-        key="live-voice-translator",
-        mode=WebRtcMode.SENDRECV,
-        audio_receiver_size=256,
-        media_stream_constraints={"audio": True, "video": False},
-        audio_processor_factory=processor_factory,
-        async_processing=False,
-    )
-
-    is_playing = bool(ctx and ctx.state.playing)
-    was_playing = bool(st.session_state.get("was_playing", False))
-
-    if is_playing and not was_playing:
-        worker.clear_round_audio()
-        st.session_state.pop("captured_gemini_wave", None)
-        st.session_state["show_captured_audio"] = False
-
-    if not is_playing and was_playing and worker.last_voiced_gemini_audio:
-        wave = _build_boosted_gemini_wave(list(worker.last_voiced_gemini_audio), gain=gain)
-        if wave is not None:
-            st.session_state["captured_gemini_wave"] = wave
-        worker.clear_round_audio()
-
-    st.session_state["was_playing"] = is_playing
-
-    if is_playing:
-        st.info(
-            "Recording this round—live transcript is active. Click **STOP** when done, then click **Play Captured Gemini Audio**."
-        )
     else:
-        if st.button("Play Captured Gemini Audio"):
+        worker.update_api_key(api_key)
+
+    st.caption(
+        f"Target Language: **{selected_lang_name}** — Record and then play the translated audio ."
+    )
+
+    left_col, right_col = st.columns([1.15, 1.0], gap="large")
+
+    with left_col:
+        with st.container(border=True):
+            st.subheader("Start Recording")
+            recorded_audio = st.audio_input(
+                "Click the mic icon to start recording, then stop when finished",
+                key="browser_mic_recorder",
+            )
+
+            if recorded_audio is not None and st.button(
+                "Send Recorded Mic Audio to Translator",
+                type="primary",
+                use_container_width=True,
+            ):
+                worker.clear_round_audio()
+                st.session_state.pop("captured_gemini_wave", None)
+                st.session_state["show_captured_audio"] = False
+                mic_progress = st.progress(0.0)
+                with st.spinner("Streaming recorded mic audio to Gemini Live..."):
+                    sent_chunks = _stream_audio_bytes_to_worker(
+                        recorded_audio.getvalue(), worker=worker, progress_bar=mic_progress
+                    )
+                st.success(f"Streamed {sent_chunks} recorded mic chunks into the live translator.")
+                time.sleep(2.0)
+                if worker.last_voiced_gemini_audio:
+                    wave = _build_boosted_gemini_wave(
+                        list(worker.last_voiced_gemini_audio), gain=gain
+                    )
+                    if wave is not None:
+                        st.session_state["captured_gemini_wave"] = wave
+                        st.session_state["show_captured_audio"] = True
+
+    with right_col:
+        with st.container(border=True):
+            st.subheader("Translated Output")
+            st.caption("Generate or replay the translated voice response from the latest round.")
+
+            if st.button(
+                "Play Captured Gemini Audio",
+                use_container_width=True,
+            ):
+                if worker.last_voiced_gemini_audio:
+                    wave = _build_boosted_gemini_wave(
+                        list(worker.last_voiced_gemini_audio), gain=gain
+                    )
+                    if wave is not None:
+                        st.session_state["captured_gemini_wave"] = wave
+                    worker.clear_round_audio()
+
+                if "captured_gemini_wave" in st.session_state:
+                    st.session_state["show_captured_audio"] = True
+                else:
+                    st.warning("No new voiced Gemini audio (peak >= 50) was captured in this round.")
+
+            if (
+                st.session_state.get("show_captured_audio")
+                and "captured_gemini_wave" in st.session_state
+            ):
+                st.caption("Captured Gemini translated audio (latest round only):")
+                st.audio(st.session_state["captured_gemini_wave"], sample_rate=48000)
+            else:
+                st.info("Translated audio will appear here once a round is processed.")
+
+    with st.expander("Fallback: Translate an Uploaded Audio File (.wav / .mp3 / .m4a / .ogg)"):
+        uploaded_file = st.file_uploader(
+            "Choose a speech audio file",
+            type=["wav", "mp3", "m4a", "ogg"],
+            key="fallback_audio_uploader",
+        )
+        if uploaded_file is not None and st.button("Send Uploaded Audio to Translator"):
+            worker.clear_round_audio()
+            st.session_state.pop("captured_gemini_wave", None)
+            st.session_state["show_captured_audio"] = False
+            progress_bar = st.progress(0.0)
+            with st.spinner("Streaming audio file to Gemini Live..."):
+                sent_chunks = _stream_audio_bytes_to_worker(
+                    uploaded_file.getvalue(), worker=worker, progress_bar=progress_bar
+                )
+            st.success(f"Streamed {sent_chunks} audio chunks into the live translator.")
+            time.sleep(2.0)
             if worker.last_voiced_gemini_audio:
                 wave = _build_boosted_gemini_wave(list(worker.last_voiced_gemini_audio), gain=gain)
                 if wave is not None:
                     st.session_state["captured_gemini_wave"] = wave
-                worker.clear_round_audio()
-
-            if "captured_gemini_wave" in st.session_state:
-                st.session_state["show_captured_audio"] = True
-            else:
-                st.warning("No new voiced Gemini audio (peak >= 50) was captured in this round.")
-
-        if st.session_state.get("show_captured_audio") and "captured_gemini_wave" in st.session_state:
-            st.caption("Captured Gemini translated audio (latest round only):")
-            st.audio(st.session_state["captured_gemini_wave"], sample_rate=48000)
+                    st.session_state["show_captured_audio"] = True
 
     if worker.last_error:
         st.warning(
@@ -239,7 +381,7 @@ def main() -> None:
         )
     else:
         status_text = "Connected to Gemini Live" if worker.is_connected else "Connecting / Idle..."
-        st.caption(f"Status: {status_text} | WebRTC active: {is_playing}")
+        st.caption(f"Status: {status_text}")
 
     render_live_transcript_and_metrics(worker)
 

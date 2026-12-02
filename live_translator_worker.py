@@ -104,7 +104,7 @@ class TranscriptItem:
 class GeminiLiveTranslatorWorker:
     """
     Background thread running an asyncio event loop that streams 16 kHz PCM16 mic
-    audio to Gemini Live API and receives real-time translated audio + text.
+    or uploaded audio to Gemini Live API and receives real-time translated audio + text.
     """
 
     def __init__(
@@ -113,8 +113,8 @@ class GeminiLiveTranslatorWorker:
         target_language_code: str = "ml",
         model: str = DEFAULT_LIVE_MODEL,
         auto_reconnect: bool = True,
-        mic_maxsize: int = 200,
-        out_maxsize: int = 25,
+        mic_maxsize: int = 300,
+        out_maxsize: int = 50,
         transcript_maxsize: int = 300,
     ) -> None:
         self.api_key = api_key
@@ -142,6 +142,13 @@ class GeminiLiveTranslatorWorker:
         self.last_gemini_audio: list[np.ndarray] = []
         self.last_voiced_gemini_audio: list[np.ndarray] = []
 
+    def update_api_key(self, new_api_key: str) -> None:
+        cleaned = (new_api_key or "").strip()
+        if cleaned and cleaned != self.api_key:
+            self.api_key = cleaned
+            self.last_error = None
+            self.force_reconnect()
+
     def _put_nowait_drop_oldest(self, q: queue.Queue[Any], item: Any) -> None:
         try:
             q.put_nowait(item)
@@ -154,6 +161,10 @@ class GeminiLiveTranslatorWorker:
                 q.put_nowait(item)
             except queue.Full:
                 pass
+
+    def enqueue_pcm16_16k_chunk(self, chunk: bytes) -> None:
+        if chunk:
+            self._put_nowait_drop_oldest(self.mic_queue, chunk)
 
     def _drain_queue(self, q: queue.Queue[Any]) -> None:
         while True:
@@ -240,14 +251,16 @@ class GeminiLiveTranslatorWorker:
         )
 
     async def _session_supervisor(self) -> None:
-        client = genai.Client(
-            api_key=self.api_key,
-            http_options={"api_version": "v1alpha"},
-        )
         config = self._build_live_config()
 
         while not self._stop_event.is_set():
             self._reconnect_event.clear()
+            client = genai.Client(
+                api_key=self.api_key,
+                http_options={"api_version": "v1alpha"},
+            )
+            backoff_seconds = 1.0
+
             try:
                 async with client.aio.live.connect(model=self.model, config=config) as session:
                     self.is_connected = True
@@ -274,9 +287,8 @@ class GeminiLiveTranslatorWorker:
                 self.last_error = f"APIError: {type(exc).__name__}: {exc}"
                 print(f"[Worker Error] {self.last_error}", flush=True)
                 err_str = str(exc).lower()
-                if "quota" in err_str or "1011" in err_str:
-                    self.auto_reconnect = False
-                    break
+                if "quota" in err_str or "1011" in err_str or "resource_exhausted" in err_str:
+                    backoff_seconds = 6.0
             finally:
                 self.is_connected = False
 
@@ -286,7 +298,7 @@ class GeminiLiveTranslatorWorker:
                 break
 
             self.reconnect_count += 1
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(backoff_seconds)
 
     async def _send_mic_loop(self, session: Any) -> None:
         while not self._stop_event.is_set() and not self._reconnect_event.is_set():
